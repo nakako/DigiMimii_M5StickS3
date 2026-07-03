@@ -12,6 +12,17 @@
 
 
 // ------------------------------------------------------
+// MIDI Unit接続UART
+//
+// TX(GPIO1) → MIDI Unit RX
+// 31250bpsはMIDIの標準通信速度
+// ------------------------------------------------------
+HardwareSerial MidiSerial(1);
+
+const int MIDI_TX_PIN = 9;
+const int MIDI_BAUD = 31250;
+
+// ------------------------------------------------------
 // Wi-Fi情報
 // ------------------------------------------------------
 struct WiFiInfo {
@@ -79,6 +90,36 @@ int channelToMidiNote(int channel) {
 
 
 // ------------------------------------------------------
+// RSSIをMIDI音量(0〜127)に変換
+// ------------------------------------------------------
+int rssiToVelocity(int rssi) {
+  // Wi-Fiの現実的な範囲を想定
+  // -100 ～ -30 dBmくらい
+
+  if (rssi <= -100) return 0;
+  if (rssi >= -30) return 127;
+
+  // 線形変換
+  return map(rssi, -100, -30, 0, 127);
+}
+
+
+// ------------------------------------------------------
+// BSSIDからGM音色番号(0～127)を作る
+// ------------------------------------------------------
+int bssidToInstrument(String bssid) {
+  // BSSIDの末尾2文字(16進数)を取得
+  String hex = bssid.substring(bssid.length() - 2);
+
+  // 16進文字列 → 数値へ変換
+  int value = (int)strtol(hex.c_str(), NULL, 16);
+
+  // GM音色番号(0～127)へ変換
+  return value % 128;
+}
+
+
+// ------------------------------------------------------
 // MIDIノート番号を音名へ変換する
 //
 // 引数
@@ -111,6 +152,61 @@ String midiNoteToName(int note) {
 
 
 // ------------------------------------------------------
+// Program Change
+//
+// instrument
+// 0～127
+// ------------------------------------------------------
+void sendProgramChange(byte instrument) {
+  MidiSerial.write(0xC0);        // Program Change
+  MidiSerial.write(instrument);  // 音色番号
+}
+
+
+// ------------------------------------------------------
+// Note On
+// ------------------------------------------------------
+void sendNoteOn(byte note, byte velocity) {
+  MidiSerial.write(0x90);  // Note On
+  MidiSerial.write(note);
+  MidiSerial.write(velocity);
+}
+
+
+// ------------------------------------------------------
+// Note Off
+// ------------------------------------------------------
+void sendNoteOff(byte note) {
+  MidiSerial.write(0x80);  // Note Off
+  MidiSerial.write(note);
+  MidiSerial.write(0);
+}
+
+
+// ------------------------------------------------------
+// 1音演奏する
+//
+// instrument : GM音色番号(0～127)
+// note       : MIDIノート番号
+// velocity   : 音量
+// ------------------------------------------------------
+void playNote(int instrument, int note, int velocity)
+{
+  // 音色を変更
+  sendProgramChange(instrument);
+
+  // 音を鳴らす
+  sendNoteOn(note, velocity);
+
+  // 音の長さ
+  delay(200);
+
+  // 音を止める
+  sendNoteOff(note);
+}
+
+
+// ------------------------------------------------------
 // 初期化処理
 // 電源投入時に1回だけ実行される
 // ------------------------------------------------------
@@ -136,6 +232,13 @@ void setup() {
   WiFi.disconnect();
 
   delay(100);
+
+  // MIDI UART開始
+  MidiSerial.begin(
+    MIDI_BAUD,
+    SERIAL_8N1,
+    -1,  // RXは使わない
+    MIDI_TX_PIN);
 
   // タイトル表示
   M5.Display.println("DIGIMIMII");
@@ -198,8 +301,8 @@ void loop() {
   M5.Display.printf("%d AP Found\n", count);
 
 
-  // 最大8件まで表示
-  for (int i = 0; i < count && i < 8; i++) {
+  // 最大5件まで表示
+  for (int i = 0; i < count && i < 5; i++) {
     // SSID取得
     String ssid = wifiList[i].ssid;
 
@@ -218,9 +321,22 @@ void loop() {
     // MIDIノート番号を音名へ変換
     String noteName = midiNoteToName(note);
 
+    // RSSIをMIDI音量(0〜127)に変換
+    int velocity = rssiToVelocity(rssi);
+
+    // BSSIDから音色IDを作る（簡易版）
+    int instrument = bssidToInstrument(bssid);
+
+    // ----------------------------------------------------
+    // テスト用
+    // Wi-Fiチャンネルに対応した音を鳴らす
+    // ----------------------------------------------------
+    playNote(instrument, note, velocity);
+
+
     // SSID・RSSI表示
     M5.Display.setTextColor(WHITE);
-    M5.Display.printf("%s : %d dBm : \n",
+    M5.Display.printf("%s : %d dBm\n",
                       ssid.c_str(),
                       rssi);
 
@@ -235,6 +351,12 @@ void loop() {
                       channel,
                       note,
                       noteName.c_str());
+
+    // 音量と音色IDを表示
+    M5.Display.setTextColor(MAGENTA);
+    M5.Display.printf("VEL=%3d INST=%d\n",
+                      velocity,
+                      instrument);
   }
 
   // 3秒待って再スキャン

@@ -11,6 +11,11 @@
 #include <WiFi.h>
 
 
+// ESP32 Bluetoothライブラリ
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+
 // ------------------------------------------------------
 // MIDI Unit接続UART
 //
@@ -42,6 +47,27 @@ int tempoMs = NOTE_LENGTH;  // テンポ（WiFi密度で変化）
 int chordSize = 1;          // 和音数
 int playProbability = 50;   // 発音確率
 
+
+// ------------------------------------------------------
+// モード
+// ------------------------------------------------------
+// 演奏モード
+enum PlayMode {
+  WIFI_ONLY,
+  BT_ONLY,
+  MIXED
+};
+
+PlayMode mode = MIXED;
+
+
+// 表示モード
+enum DisplayMode {
+  SHOW_WIFI,
+  SHOW_BT
+};
+
+DisplayMode displayMode = SHOW_WIFI;
 
 // ------------------------------------------------------
 // リズムパターン
@@ -105,10 +131,52 @@ struct WiFiInfo {
   int channel;   // チャンネル
 };
 
-// 最大32件保存
-WiFiInfo wifiList[32];
+// ------------------------------------------------------
+// Bluetooth情報
+// ------------------------------------------------------
+struct BtInfo {
+  String mac;
+  int rssi;
+};
+
+// ------------------------------------------------------
+// Phase10：Wi-Fi音楽DNA
+// ------------------------------------------------------
+struct WiFiDNA {
+  int motif[8];      // メロディパターン
+  int octaveShift;   // 音域
+  int rhythmBias;    // リズム傾向
+  int velocityBias;  // 強さ傾向
+  int rhythmType;
+  bool initialized;
+};
+
+
+// ------------------------------------------------------
+// 演奏者情報
+// ------------------------------------------------------
+struct Player {
+  bool active;
+  WiFiInfo wifi;
+  WiFiDNA dna;
+  // 演奏状態
+  int currentNote;   // 今鳴っている音
+  int previousNote;  // 1つ前の音
+  int phrase;        // フレーズ位置
+  int energy;        // 演奏の勢い
+  // タイマー
+  unsigned long nextTick;
+};
+
+//　最大32件保存
+WiFiInfo wifiList[32];    // WiFi一覧
+BtInfo btList[32];        // Bluetooth一覧
+WiFiDNA wifiDNAList[32];  // 個性一覧
+Player players[32];       // プレイヤー一覧
 
 int count = 0;
+int btCount = 0;
+
 
 struct ChordNote {
   int ch;
@@ -140,20 +208,6 @@ int allocActiveNote() {
   }
   return -1;  // 空きなし
 }
-
-// ------------------------------------------------------
-// Phase10：Wi-Fi音楽DNA
-// ------------------------------------------------------
-struct WiFiDNA {
-  int motif[8];      // メロディパターン
-  int octaveShift;   // 音域
-  int rhythmBias;    // リズム傾向
-  int velocityBias;  // 強さ傾向
-  int rhythmType;
-  bool initialized;
-};
-
-WiFiDNA wifiDNAList[32];
 
 
 // ------------------------------------------------------
@@ -373,43 +427,6 @@ void updateMusicParameters(int wifiCount) {
 }
 
 
-// void playChord(int baseCh, WiFiInfo* apList, int count) {
-
-//   for (int i = 0; i < count; i++) {
-
-//     int ch = assignChannel(i);
-//     int note = channelToMidiNote(apList[i].channel);
-//     int vel = rssiToVelocity(apList[i].rssi);
-//     int inst = bssidToInstrument(apList[i].bssid);
-
-//     sendProgramChange(ch, inst);  // ★追加
-//     sendNoteOn(ch, note, vel);
-//   }
-
-//   delay(GATE_TIME);
-
-//   for (int i = 0; i < count; i++) {
-//     int ch = assignChannel(i);
-//     int note = channelToMidiNote(apList[i].channel);
-
-//     sendNoteOff(ch, note);
-//   }
-// }
-
-// ------------------------------------------------------
-// 発音確率
-// | RSSI | threshold | 発音確率 |
-// | ---- | --------- | ------- |
-// | -90  | 20        | 20%     |
-// | -60  | 60        | 60%     |
-// | -30  | 90        | 90%     |
-// ------------------------------------------------------
-// bool shouldPlay(int rssi) {
-//   int threshold = map(rssi, -90, -30, 20, 90);
-//   int roll = random(0, 100);
-//   return roll < threshold;
-// }
-
 // ------------------------------------------------------
 // RSSIソート
 // ------------------------------------------------------
@@ -431,17 +448,42 @@ void sortWiFiByRSSI(WiFiInfo* list, int count) {
 
 
 // ------------------------------------------------------
-// 1音演奏する
-//
-// instrument : GM音色番号(0～127)
-// note       : MIDIノート番号
-// velocity   : 音量
+// Bluetoothスキャン関数
 // ------------------------------------------------------
-// void playNote(int channel, int note, int velocity) {
-//   sendNoteOn(channel, note, velocity);
-//   // delay(GATE_TIME);
-//   sendNoteOff(channel, note);
-// }
+void scanBluetooth() {
+
+  BLEDevice::init("");
+
+  BLEScan* pBLEScan = BLEDevice::getScan();
+  pBLEScan->setActiveScan(true);
+
+  BLEScanResults* results = pBLEScan->start(2);
+
+  btCount = results->getCount();
+  if (btCount > 32) btCount = 32;
+
+  for (int i = 0; i < btCount; i++) {
+
+    BLEAdvertisedDevice dev = results->getDevice(i);
+
+    btList[i].mac = dev.getAddress().toString().c_str();
+    btList[i].rssi = dev.getRSSI();
+  }
+
+  pBLEScan->clearResults();
+}
+
+
+
+// ------------------------------------------------------
+// WiFiとBluetoothを切り替える関数
+// ------------------------------------------------------
+int getActiveCount() {
+  if (mode == WIFI_ONLY) return count;
+  if (mode == BT_ONLY) return btCount;
+  return count + btCount;
+}
+
 
 
 // ------------------------------------------------------
@@ -452,7 +494,7 @@ void buildChord(int count) {
 
   for (int i = 0; i < count && chordCount < 16; i++) {
 
-    WiFiInfo ap = wifiList[i];
+    WiFiInfo ap = players[i].wifi;
 
     int note = channelToMidiNote(ap.channel);
     int vel = rssiToVelocity(ap.rssi);
@@ -487,6 +529,51 @@ void playChord() {
   }
 }
 
+
+// ------------------------------------------------------
+// 画面表示
+// ------------------------------------------------------
+void drawScreen() {
+
+  // 画面を全部消す
+  M5.Display.fillScreen(BLACK);
+
+  // 左上から書く
+  M5.Display.setCursor(0, 0);
+
+  // タイトル
+  M5.Display.setTextColor(YELLOW);
+
+  if (displayMode == SHOW_WIFI) {
+    M5.Display.printf("WiFi : %d AP Found\n", count);
+
+    for (int i = 0; i < count && i < MAX_PLAY_AP; i++) {
+
+      M5.Display.setTextColor(WHITE);
+      M5.Display.printf("%s\n", wifiList[i].ssid.c_str());
+
+      M5.Display.setTextColor(CYAN);
+      M5.Display.printf("%d dBm\n", wifiList[i].rssi);
+
+      M5.Display.println();
+    }
+
+  } else {
+
+    M5.Display.printf("Bluetooth : %d Device\n", btCount);
+
+    for (int i = 0; i < btCount && i < MAX_PLAY_AP; i++) {
+
+      M5.Display.setTextColor(WHITE);
+      M5.Display.printf("%s\n", btList[i].mac.c_str());
+
+      M5.Display.setTextColor(CYAN);
+      M5.Display.printf("%d dBm\n", btList[i].rssi);
+
+      M5.Display.println();
+    }
+  }
+}
 
 
 // ------------------------------------------------------
@@ -542,6 +629,23 @@ void setup() {
 // setup()終了後に繰り返し実行される
 // ------------------------------------------------------
 void loop() {
+  // 本体ボタンやタッチ画面などの入力デバイスの現在の状態を読み取り、更新するための関数
+  M5.update();
+
+  // ボタンが押されたか調べる
+  if (M5.BtnA.wasPressed()) {
+    // Wifi表示の時
+    if (displayMode == SHOW_WIFI) {
+      // ディスプレイモード：Bluetooth表示に変更
+      displayMode = SHOW_BT;
+    } else {
+      // ディスプレイモード：Wifi表示に変更
+      displayMode = SHOW_WIFI;
+    }
+    // LCDに描画
+    drawScreen();
+  }
+
   // 常時NoteOff監視
   for (int i = 0; i < 32; i++) {
     if (activeNotes[i].used && (long)(millis() - activeNotes[i].offTime) >= 0) {
@@ -566,6 +670,7 @@ void loop() {
     delay(50);
 
     int n = WiFi.scanNetworks();
+    scanBluetooth();
 
     if (n < 0) {
       M5.Display.fillScreen(BLACK);
@@ -581,251 +686,153 @@ void loop() {
     updateMusicParameters(count);
 
     for (int i = 0; i < count; i++) {
-      wifiList[i] = WiFiInfo();  // 初期化
-      wifiList[i].ssid = WiFi.SSID(i);
-      wifiList[i].bssid = WiFi.BSSIDstr(i);
-      wifiList[i].rssi = WiFi.RSSI(i);
-      wifiList[i].channel = WiFi.channel(i);
+      players[i].wifi = WiFiInfo();  // 初期化
+      players[i].wifi.ssid = WiFi.SSID(i);
+      players[i].wifi.bssid = WiFi.BSSIDstr(i);
+      players[i].wifi.rssi = WiFi.RSSI(i);
+      players[i].wifi.channel = WiFi.channel(i);
 
       // WiFiごとのDNA生成
-      generateDNA(i, wifiList[i].bssid);
+      generateDNA(i, players[i].wifi.bssid);
+
+      // WiFi情報をPlayerへコピー
+      players[i].active = true;
+      wifiList[i] = players[i].wifi;
     }
 
     // ----------------------------------------------------
     // LCD表示
     // ----------------------------------------------------
-    // 画面クリア
-    M5.Display.fillScreen(BLACK);
-    // カーソルを左上へ移動
-    M5.Display.setCursor(0, 0);
-    // 検出数表示
-    M5.Display.setTextColor(YELLOW);
-    M5.Display.printf("%d AP Found\n", count);
-
     sortWiFiByRSSI(wifiList, count);
-  }
+    drawScreen();
 
-  // 最大5件まで表示
-  for (int i = 0; i < count && i < MAX_PLAY_AP; i++) {
-    // SSID取得
-    String ssid = wifiList[i].ssid;
-    // RSSI取得
-    int rssi = wifiList[i].rssi;
-    // BSSID取得
-    String bssid = wifiList[i].bssid;
-    // Channnel取得
-    int channel = wifiList[i].channel;
-    // Wi-FiチャンネルからMIDIノート番号へ変換
-    int note = channelToMidiNote(channel);
-    // MIDIノート番号を音名へ変換
-    String noteName = midiNoteToName(note);
-    // RSSIをMIDI音量(0〜127)に変換
-    int velocity = rssiToVelocity(rssi);
-    // BSSIDから音色IDを作る（簡易版）
-    int instrument = bssidToInstrument(bssid);
-    // SSID・RSSI表示
-    M5.Display.setTextColor(WHITE);
-    M5.Display.printf("%s : %d dBm\n", ssid.c_str(), rssi);
-    // BSSID表示
-    M5.Display.setTextColor(CYAN);
-    M5.Display.printf("%s, ", bssid.c_str());
-    // チャンネルとMIDIノート番号を表示
-    M5.Display.setTextColor(GREEN);
-    M5.Display.printf("CH=%2d NOTE=%2d(%s)\n", channel, note, noteName.c_str());
-    // 音量と音色IDを表示
-    M5.Display.setTextColor(MAGENTA);
-    M5.Display.printf("VEL=%3d INST=%d\n", velocity, instrument);
-  }
-
-  // ----------------------------
-  // 時間制御（テンポ）
-  // ----------------------------
-  if (millis() - lastPlayTime < tempoMs) {
-    return;
-  }
-
-  lastPlayTime = millis();
-
-  // ----------------------------
-  // ステップ進行
-  // ----------------------------
-  // stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
-  // ★フレーズの中だけ進める（0〜3）
-  phraseStep = (phraseStep + 1) % 4;
-  if (phraseStep == 0) {
-
-    // リズムを進める
-    stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
-
-    // 次のWi-Fiへ交代
-    phraseOwner++;
-
-    if (phraseOwner >= count) {
-      phraseOwner = 0;
-    }
-  }
-
-  // ★4回に1回だけリズムを進める
-  if (phraseStep == 0) {
-    stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
-  }
-
-  if (currentPlayIndex >= count) {
-    currentPlayIndex = 0;
-  }
-
-
-  Serial.printf("A phrase=%d step=%d\n", phraseStep, stepIndex);
-
-  // ----------------------------
-  // ベースWiFi
-  // ----------------------------
-  // WiFiInfo baseAp = wifiList[currentPlayIndex];
-
-  // ----------------------------
-  // リズム判定
-  // ----------------------------
-  WiFiDNA dna = wifiDNAList[phraseOwner];
-
-  // 基本リズム（WiFiの個性）
-  bool isRest = (rhythmPatterns[dna.rhythmType][stepIndex] == 0);
-
-  // 軽い揺らぎ（崩しすぎない）
-  // if (dna.rhythmBias > 80 && random(100) < 10) {
-  //   isRest = true;
-  // }
-  // Wi-Fiごとの“揺らぎ”を追加
-  // WiFiDNA dna = wifiDNAList[currentPlayIndex];
-
-  // bool isRest =
-  //   (MASTER_BEAT[stepIndex] == 0) || (random(100) < (100 - playProbability));
-
-  // if (dna.rhythmBias > 80) {
-  //   isRest = (random(100) < 20);
-  // }
-
-  if (isRest) {
-    // currentPlayIndex++;
-    return;
-  }
-
-  // ----------------------------
-  // ここが重要：和音生成
-  // ----------------------------
-  int notesPlayed = 0;
-
-  for (int i = 0; i < count && notesPlayed < chordSize; i++) {
-
-    WiFiInfo ap = wifiList[(phraseOwner + i) % count];
-    WiFiDNA dna2 = wifiDNAList[(phraseOwner + i) % count];
-
-    // モチーフ（固定）
-    int motifStep = stepIndex % 8;
-
-    // DNAベースの音
-    int note = 60 + (dna2.motif[motifStep] * 2);
-
-    // 音域補正
-    note += dna2.octaveShift * 12;
-
-    int velocity = rssiToVelocity(ap.rssi);
-
-    // DNAによる癖
-    velocity += dna2.velocityBias;
-
-    // 範囲制限
-    if (velocity < 1) velocity = 1;
-    if (velocity > 127) velocity = 127;
-
-    // アクセント判定
-    bool isAccent = (stepIndex % 4 == 0);
-    if (isAccent) {
-      velocity = min(127, (int)(velocity * 1.3));
+    // ----------------------------
+    // 時間制御（テンポ）
+    // ----------------------------
+    if (millis() - lastPlayTime < tempoMs) {
+      return;
     }
 
-    // 音量調整
-    // 音量調整
-    velocity = (int)(velocity * MASTER_VOLUME);
+    lastPlayTime = millis();
 
-    // フレーズ内のアクセント
-    switch (phraseStep) {
+    // ----------------------------
+    // ステップ進行
+    // ----------------------------
+    // stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
+    // ★フレーズの中だけ進める（0〜3）
+    phraseStep = (phraseStep + 1) % 4;
+    if (phraseStep == 0) {
 
-      case 0:  // フレーズ開始
-        velocity = min(127, (int)(velocity * 1.30));
-        break;
+      // リズムを進める
+      stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
 
-      case 1:  // 通常
-        break;
+      // 次のWi-Fiへ交代
+      phraseOwner++;
 
-      case 2:  // 少し弱く
-        velocity = (int)(velocity * 0.85);
-        break;
-
-      case 3:  // フレーズ終わり
-        velocity = (int)(velocity * 0.70);
-        break;
+      if (count <= 0) return;
     }
-    // デバッグ用の表示
-    Serial.printf("phrase=%d velocity=%d\n", phraseStep, velocity);
 
-    // チャンネル決定
-    int midiCh = assignChannel(notesPlayed);
+    if (currentPlayIndex >= count) {
+      currentPlayIndex = 0;
+    }
 
-    // 発音確率（弱すぎると音が消えるので下限保証）
-    // int prob = max(playProbability, 60);
-    // フレーズの頭は必ず鳴らす
-    int prob = (phraseStep == 0) ? 100 : playProbability;
 
-    if (random(100) < prob) {
+    Serial.printf("A phrase=%d step=%d\n", phraseStep, stepIndex);
+
+    if (Serial.available()) {
+      char c = Serial.read();
+
+      if (c == 'w') mode = WIFI_ONLY;
+      if (c == 'b') mode = BT_ONLY;
+      if (c == 'm') mode = MIXED;
+    }
+
+    // ----------------------------
+    // ベースWiFi
+    // ----------------------------
+    // WiFiInfo baseAp = wifiList[currentPlayIndex];
+
+    // ----------------------------
+    // リズム判定
+    // ----------------------------
+    WiFiDNA dna = wifiDNAList[phraseOwner];
+
+    // 基本リズム（WiFiの個性）
+    bool isRest = (rhythmPatterns[dna.rhythmType][stepIndex] == 0);
+
+    if (isRest) {
+      return;
+    }
+
+    // ----------------------------
+    // ここが重要：和音生成
+    // ----------------------------
+    int notesPlayed = 0;
+
+    for (int i = 0; i < 32 && notesPlayed < chordSize; i++) {
+
+      int midiCh = assignChannel(notesPlayed);
+
+      int note;
+      int velocity;
+
+      // ----------------------------
+      // WiFiモード
+      // ----------------------------
+      if (mode == WIFI_ONLY && i < count) {
+
+        WiFiInfo ap = wifiList[i];
+
+        note = channelToMidiNote(ap.channel);
+        velocity = rssiToVelocity(ap.rssi);
+
+      }
+
+      // ----------------------------
+      // Bluetoothモード
+      // ----------------------------
+      else if (mode == BT_ONLY && i < btCount) {
+
+        BtInfo bt = btList[i];
+
+        note = 60 + (abs(bt.rssi) % 24);  // シンプル変換
+        velocity = map(bt.rssi, -100, -30, 20, 127);
+
+      }
+
+      // ----------------------------
+      // MIXモード
+      // ----------------------------
+      else if (mode == MIXED) {
+
+        if (i < count) {
+          WiFiInfo ap = wifiList[i];
+          note = channelToMidiNote(ap.channel);
+          velocity = rssiToVelocity(ap.rssi);
+        } else if (i - count < btCount) {
+          BtInfo bt = btList[i - count];
+          note = 60 + (abs(bt.rssi) % 24);
+          velocity = map(bt.rssi, -100, -30, 20, 127);
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+
+      // 音量安全化
+      velocity = max(1, min(127, velocity));
+
       sendNoteOn(midiCh, note, velocity);
 
-      // 鳴らした記録を残す
       int idx = allocActiveNote();
-
       if (idx >= 0) {
         activeNotes[idx].used = true;
         activeNotes[idx].channel = midiCh;
         activeNotes[idx].note = note;
         activeNotes[idx].offTime = millis() + GATE_TIME;
       }
-      // delay(GATE_TIME);
-      // // 即時OFF予約（配列管理）
-      // sendNoteOff(midiCh, note);
       notesPlayed++;
     }
   }
-
-  // ----------------------------
-  // 音の長さ
-  // ----------------------------
-  delay(GATE_TIME);
-
-  // ----------------------------
-  // NoteOff（同じ構造で消す）
-  // ----------------------------
-  // notesPlayed = 0;
-
-  // for (int i = 0; i < count && notesPlayed < chordSize; i++) {
-
-  // WiFiInfo ap = wifiList[(currentPlayIndex + i) % count];
-  // WiFiDNA dna = wifiDNAList[(currentPlayIndex + i) % count];
-
-  //   int motifIndex = getMotifIndex(ap.bssid);
-  // int motifStep = stepIndex % 8;
-
-  // int note = 60 + MOTIF[dna.rhythmType % 5][motifStep];
-  // int midiCh = assignChannel(notesPlayed);
-  //   int note = 60 + MOTIF[motifIndex][motifStep];
-  //   int midiCh = assignChannel(notesPlayed);
-
-  // sendNoteOff(midiCh, note);
-  // notesPlayed++;
-
-  // ----------------------------
-  // 次へ
-  // ----------------------------
-  currentPlayIndex++;
-
-  // デバッグ用の表示
-  // Serial.printf("B phrase=%d step=%d\n", phraseStep, stepIndex);
 }

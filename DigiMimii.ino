@@ -667,6 +667,28 @@ void setup() {
   delay(2000);
 }
 
+
+// ------------------------------------------------------
+// ボタン処理
+// ------------------------------------------------------
+void updateButtons() {
+
+  // ボタンが押されたか調べる
+  if (M5.BtnA.wasPressed()) {
+
+    // 表示モード切り替え
+    if (displayMode == SHOW_WIFI) {
+      displayMode = SHOW_BT;
+    } else {
+      displayMode = SHOW_WIFI;
+    }
+
+    // 画面を書き直す
+    drawScreen();
+  }
+}
+
+
 // ------------------------------------------------------
 // メインループ
 // setup()終了後に繰り返し実行される
@@ -675,19 +697,8 @@ void loop() {
   // 本体ボタンやタッチ画面などの入力デバイスの現在の状態を読み取り、更新するための関数
   M5.update();
 
-  // ボタンが押されたか調べる
-  if (M5.BtnA.wasPressed()) {
-    // Wifi表示の時
-    if (displayMode == SHOW_WIFI) {
-      // ディスプレイモード：Bluetooth表示に変更
-      displayMode = SHOW_BT;
-    } else {
-      // ディスプレイモード：Wifi表示に変更
-      displayMode = SHOW_WIFI;
-    }
-    // LCDに描画
-    drawScreen();
-  }
+  // ボタン処理
+  updateButtons();
 
   // 常時NoteOff監視
   for (int i = 0; i < 32; i++) {

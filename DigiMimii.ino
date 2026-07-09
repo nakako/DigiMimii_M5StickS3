@@ -49,6 +49,29 @@ int playProbability = 50;   // 発音確率
 
 
 // ------------------------------------------------------
+// システム状態
+// loop()はこの状態に従って動きます
+// ------------------------------------------------------
+enum SystemState {
+
+  // 普段の状態
+  STATE_IDLE,
+
+  // Wi-Fiスキャン開始
+  STATE_SCAN_START,
+
+  // Wi-Fi終了待ち
+  STATE_SCAN_WAIT,
+
+  // スキャン結果反映
+  STATE_UPDATE
+};
+
+// 現在の状態
+SystemState systemState = STATE_IDLE;
+
+
+// ------------------------------------------------------
 // モード
 // ------------------------------------------------------
 // 演奏モード
@@ -117,6 +140,8 @@ unsigned long lastPlayTime = 0;
 int currentPlayIndex = 0;
 // 最後にWi-Fiをスキャンした時刻
 unsigned long lastScanTime = 0;
+// 非同期スキャン開始済み？
+bool wifiScanRunning = false;
 // Wi-Fiスキャン間隔（5秒）
 const unsigned long SCAN_INTERVAL = 5000;
 
@@ -448,6 +473,24 @@ void sortWiFiByRSSI(WiFiInfo* list, int count) {
 
 
 // ------------------------------------------------------
+// 非同期Wi-Fiスキャン開始
+// ------------------------------------------------------
+void startWifiScan() {
+
+  // 古い結果を削除
+  WiFi.scanDelete();
+
+  // 少し待つ
+  delay(20);
+
+  // 引数を　true にすると非同期になる。引数を入れないと同期（スキャンが終わるまで待機）
+  WiFi.scanNetworks(true);
+
+  wifiScanRunning = true;
+}
+
+
+// ------------------------------------------------------
 // Bluetoothスキャン関数
 // ------------------------------------------------------
 void scanBluetooth() {
@@ -654,185 +697,92 @@ void loop() {
     }
   }
 
-  // Wi-Fiスキャンの時間になったか？
-  bool needScan = false;
+  switch (systemState) {
 
-  if (millis() - lastScanTime >= SCAN_INTERVAL) {
-    lastScanTime = millis();
-    needScan = true;
-  }
+    //------------------------------------
+    // 普段の状態
+    //------------------------------------
+    case STATE_IDLE:
 
-  // ----------------------------
-  // WiFiスキャン
-  // ----------------------------
-  if (needScan) {
-    WiFi.scanDelete();
-    delay(50);
+      if (millis() - lastScanTime >= SCAN_INTERVAL) {
 
-    int n = WiFi.scanNetworks();
-    scanBluetooth();
+        lastScanTime = millis();
 
-    if (n < 0) {
-      M5.Display.fillScreen(BLACK);
-      M5.Display.setCursor(0, 0);
-      M5.Display.setTextColor(RED);
-      M5.Display.println("Scan Error");
-      delay(500);
-      return;
-    }
-
-    count = min(n, 32);
-
-    updateMusicParameters(count);
-
-    for (int i = 0; i < count; i++) {
-      players[i].wifi = WiFiInfo();  // 初期化
-      players[i].wifi.ssid = WiFi.SSID(i);
-      players[i].wifi.bssid = WiFi.BSSIDstr(i);
-      players[i].wifi.rssi = WiFi.RSSI(i);
-      players[i].wifi.channel = WiFi.channel(i);
-
-      // WiFiごとのDNA生成
-      generateDNA(i, players[i].wifi.bssid);
-
-      // WiFi情報をPlayerへコピー
-      players[i].active = true;
-      wifiList[i] = players[i].wifi;
-    }
-
-    // ----------------------------------------------------
-    // LCD表示
-    // ----------------------------------------------------
-    sortWiFiByRSSI(wifiList, count);
-    drawScreen();
-
-    // ----------------------------
-    // 時間制御（テンポ）
-    // ----------------------------
-    if (millis() - lastPlayTime < tempoMs) {
-      return;
-    }
-
-    lastPlayTime = millis();
-
-    // ----------------------------
-    // ステップ進行
-    // ----------------------------
-    // stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
-    // ★フレーズの中だけ進める（0〜3）
-    phraseStep = (phraseStep + 1) % 4;
-    if (phraseStep == 0) {
-
-      // リズムを進める
-      stepIndex = (stepIndex + 1) % RHYTHM_STEPS;
-
-      // 次のWi-Fiへ交代
-      phraseOwner++;
-
-      if (count <= 0) return;
-    }
-
-    if (currentPlayIndex >= count) {
-      currentPlayIndex = 0;
-    }
-
-
-    Serial.printf("A phrase=%d step=%d\n", phraseStep, stepIndex);
-
-    if (Serial.available()) {
-      char c = Serial.read();
-
-      if (c == 'w') mode = WIFI_ONLY;
-      if (c == 'b') mode = BT_ONLY;
-      if (c == 'm') mode = MIXED;
-    }
-
-    // ----------------------------
-    // ベースWiFi
-    // ----------------------------
-    // WiFiInfo baseAp = wifiList[currentPlayIndex];
-
-    // ----------------------------
-    // リズム判定
-    // ----------------------------
-    WiFiDNA dna = wifiDNAList[phraseOwner];
-
-    // 基本リズム（WiFiの個性）
-    bool isRest = (rhythmPatterns[dna.rhythmType][stepIndex] == 0);
-
-    if (isRest) {
-      return;
-    }
-
-    // ----------------------------
-    // ここが重要：和音生成
-    // ----------------------------
-    int notesPlayed = 0;
-
-    for (int i = 0; i < 32 && notesPlayed < chordSize; i++) {
-
-      int midiCh = assignChannel(notesPlayed);
-
-      int note;
-      int velocity;
-
-      // ----------------------------
-      // WiFiモード
-      // ----------------------------
-      if (mode == WIFI_ONLY && i < count) {
-
-        WiFiInfo ap = wifiList[i];
-
-        note = channelToMidiNote(ap.channel);
-        velocity = rssiToVelocity(ap.rssi);
-
+        systemState = STATE_SCAN_START;
       }
 
-      // ----------------------------
-      // Bluetoothモード
-      // ----------------------------
-      else if (mode == BT_ONLY && i < btCount) {
+      break;
 
-        BtInfo bt = btList[i];
+    //------------------------------------
+    // スキャン開始
+    //------------------------------------
+    case STATE_SCAN_START:
 
-        note = 60 + (abs(bt.rssi) % 24);  // シンプル変換
-        velocity = map(bt.rssi, -100, -30, 20, 127);
+      startWifiScan();
 
+      systemState = STATE_SCAN_WAIT;
+
+      break;
+
+    //------------------------------------
+    // スキャン待ち
+    //------------------------------------
+    case STATE_SCAN_WAIT:
+
+      if (WiFi.scanComplete() >= 0) {
+
+        systemState = STATE_UPDATE;
       }
 
-      // ----------------------------
-      // MIXモード
-      // ----------------------------
-      else if (mode == MIXED) {
+      break;
 
-        if (i < count) {
-          WiFiInfo ap = wifiList[i];
-          note = channelToMidiNote(ap.channel);
-          velocity = rssiToVelocity(ap.rssi);
-        } else if (i - count < btCount) {
-          BtInfo bt = btList[i - count];
-          note = 60 + (abs(bt.rssi) % 24);
-          velocity = map(bt.rssi, -100, -30, 20, 127);
-        } else {
+      //------------------------------------
+      // 更新
+      //------------------------------------
+    case STATE_UPDATE:
+      {
+        Serial.println("STATE_UPDATE");
+
+        int n = WiFi.scanComplete();
+
+        if (n < 0) {
+
+          wifiScanRunning = false;
+          systemState = STATE_IDLE;
           break;
         }
-      } else {
+
+        count = min(n, 32);
+
+        updateMusicParameters(count);
+
+        for (int i = 0; i < count; i++) {
+
+          players[i].wifi = WiFiInfo();
+
+          players[i].wifi.ssid = WiFi.SSID(i);
+          players[i].wifi.bssid = WiFi.BSSIDstr(i);
+          players[i].wifi.rssi = WiFi.RSSI(i);
+          players[i].wifi.channel = WiFi.channel(i);
+
+          generateDNA(i, players[i].wifi.bssid);
+
+          players[i].active = true;
+
+          wifiList[i] = players[i].wifi;
+        }
+
+        sortWiFiByRSSI(wifiList, count);
+
+        drawScreen();
+
+        WiFi.scanDelete();
+
+        wifiScanRunning = false;
+
+        systemState = STATE_IDLE;
+
         break;
       }
-
-      // 音量安全化
-      velocity = max(1, min(127, velocity));
-
-      sendNoteOn(midiCh, note, velocity);
-
-      int idx = allocActiveNote();
-      if (idx >= 0) {
-        activeNotes[idx].used = true;
-        activeNotes[idx].channel = midiCh;
-        activeNotes[idx].note = note;
-        activeNotes[idx].offTime = millis() + GATE_TIME;
-      }
-      notesPlayed++;
-    }
   }
 }

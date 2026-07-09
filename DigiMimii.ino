@@ -690,6 +690,29 @@ void updateButtons() {
 
 
 // ------------------------------------------------------
+// 鳴り終わった音を止める
+// ------------------------------------------------------
+void updateActiveNotes() {
+
+  // 全ての発音中ノートを確認
+  for (int i = 0; i < 32; i++) {
+
+    // 使用中で、止める時間になった？
+    if (activeNotes[i].used && (long)(millis() - activeNotes[i].offTime) >= 0) {
+
+      // 音を止める
+      sendNoteOff(
+        activeNotes[i].channel,
+        activeNotes[i].note);
+
+      // スロットを空ける
+      activeNotes[i].used = false;
+    }
+  }
+}
+
+
+// ------------------------------------------------------
 // メインループ
 // setup()終了後に繰り返し実行される
 // ------------------------------------------------------
@@ -700,13 +723,8 @@ void loop() {
   // ボタン処理
   updateButtons();
 
-  // 常時NoteOff監視
-  for (int i = 0; i < 32; i++) {
-    if (activeNotes[i].used && (long)(millis() - activeNotes[i].offTime) >= 0) {
-      sendNoteOff(activeNotes[i].channel, activeNotes[i].note);
-      activeNotes[i].used = false;
-    }
-  }
+  // 鳴り終わった音を止める
+  updateActiveNotes();
 
   switch (systemState) {
 

@@ -43,6 +43,7 @@ void drawScreen() {
     for (int i = 0; i < btCount && i < MAX_PLAY_AP; i++) {
 
       M5.Display.setTextColor(WHITE);
+      M5.Display.printf("%s , ", btList[i].name.c_str());
       M5.Display.printf("%s\n", btList[i].mac.c_str());
 
       M5.Display.setTextColor(CYAN);

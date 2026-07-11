@@ -4,17 +4,25 @@
 // M5StickS3 + M5Unified
 // ======================================================
 
+//======================================================
+// 1. ライブラリ
+//======================================================
+
 // M5StickS3制御ライブラリ
 #include <M5Unified.h>
 
 // ESP32 Wi-Fiライブラリ
 #include <WiFi.h>
 
-
 // ESP32 Bluetoothライブラリ
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+
+
+//======================================================
+// 2. ハードウェア設定
+//======================================================
 
 // ------------------------------------------------------
 // MIDI Unit接続UART
@@ -26,6 +34,10 @@ HardwareSerial MidiSerial(1);
 const int MIDI_TX_PIN = 9;
 const int MIDI_BAUD = 31250;
 
+
+//======================================================
+// 3. 演奏設定
+//======================================================
 
 // ------------------------------------------------------
 // 演奏設定
@@ -48,28 +60,23 @@ int chordSize = 1;          // 和音数
 int playProbability = 50;   // 発音確率
 
 
+//======================================================
+// 4. enum
+//======================================================
+
 // ------------------------------------------------------
 // システム状態
 // loop()はこの状態に従って動きます
 // ------------------------------------------------------
 enum SystemState {
-
-  // 普段の状態
-  STATE_IDLE,
-
-  // Wi-Fiスキャン開始
-  STATE_SCAN_START,
-
-  // Wi-Fi終了待ち
-  STATE_SCAN_WAIT,
-
-  // スキャン結果反映
-  STATE_UPDATE
+  STATE_IDLE,       // 普段の状態
+  STATE_SCAN_START, // Wi-Fiスキャン開始
+  STATE_SCAN_WAIT,  // Wi-Fi終了待ち
+  STATE_UPDATE      // スキャン結果反映
 };
 
 // 現在の状態
 SystemState systemState = STATE_IDLE;
-
 
 // ------------------------------------------------------
 // モード
@@ -91,6 +98,156 @@ enum DisplayMode {
 };
 
 DisplayMode displayMode = SHOW_WIFI;
+
+
+//======================================================
+// Wi-Fi演奏者の役割
+//
+// 建物の中での担当パート
+//======================================================
+enum PlayerRole {
+  ROLE_BASS,      // 低音
+  ROLE_CHORD,     // 和音
+  ROLE_PAD,       // 空間を支える
+  ROLE_ARPEGGIO,  // アルペジオ
+  ROLE_MELODY     // 主旋律
+};
+
+//======================================================
+// 5. struct
+//======================================================
+
+// ------------------------------------------------------
+// Wi-Fi情報
+// ------------------------------------------------------
+struct WiFiInfo {
+  String ssid;   // Wi-Fi名
+  String bssid;  // 固有ID
+  int rssi;      // 電波強度
+  int channel;   // チャンネル
+};
+
+// ------------------------------------------------------
+// Bluetooth情報
+struct BtInfo {
+  String name;  // 表示名
+  String mac;   // 固有ID
+  int rssi;     // 電波強度
+};
+
+// ------------------------------------------------------
+// Wi-Fi音楽DNA
+// ------------------------------------------------------
+struct WiFiDNA {
+  int motif[8];      // メロディパターン
+  int octaveShift;   // 音域
+  int rhythmBias;    // リズム傾向
+  int velocityBias;  // 強さ傾向
+  int rhythmType;
+  bool initialized;
+};
+
+
+// ------------------------------------------------------
+// 演奏者共通の状態
+// Wi-FiでもBluetoothでも共通して持つ情報
+// ------------------------------------------------------
+struct PlayerState {
+  bool active;              // この演奏者は有効か？
+  bool playing;             // 現在鳴っているか？
+  int currentNote;          // 現在鳴っている音
+  int previousNote;         // ひとつ前の音
+  int energy;               // 演奏の勢い
+  unsigned long nextTick;   // 次に演奏する時刻
+  int phrase;               // フレーズ位置
+  unsigned long lastThink;
+};
+
+
+//======================================================
+// PlayerMind
+//
+// 「今の状態」ではなく
+// 「次に演奏したい内容」を表す。
+//
+// Renderer は PlayerMind だけを見て演奏する。
+// Wi-Fi や Bluetooth の情報は見ない。
+//======================================================
+
+struct PlayerMind {
+  int nextNote;     // 次に鳴らしたい音
+  int instrument;   // 使いたい音色
+  int restLevel;    // 休みたい度
+  int targetEnergy; // 演奏したい強さ
+  PlayerRole role;  // 演奏担当パート
+};
+
+
+// ------------------------------------------------------
+// 演奏者情報
+// ------------------------------------------------------
+struct Player {
+  // 共通演奏状態
+  PlayerState state;
+
+  // 演奏者の意思
+  PlayerMind mind;
+
+  // Wi-Fi情報
+  WiFiInfo wifi;
+
+  // 音楽DNA
+  WiFiDNA dna;
+};
+
+
+//======================================================
+// Bluetooth Player用情報
+//
+// 人・持ち物などの変化する存在
+//
+//======================================================
+
+struct BluetoothPlayer {
+  // 共通演奏状態
+  PlayerState state;
+
+  // 演奏者の意思
+  PlayerMind mind;
+
+  // Bluetooth情報
+  BtInfo bluetooth;
+
+  // 最後に観測した時刻
+  unsigned long lastSeen;
+};
+
+
+struct ChordNote {
+  int ch;
+  int note;
+  int vel;
+};
+
+
+// ------------------------------------------------------
+// ActiveNote
+// ------------------------------------------------------
+struct ActiveNote {
+  bool used;
+  int channel;
+  int note;
+  unsigned long offTime;
+};
+
+
+
+//======================================================
+// 6. グローバル変数
+//======================================================
+
+Player players[32];
+BluetoothPlayer btPlayers[32];
 
 // ------------------------------------------------------
 // リズムパターン
@@ -132,108 +289,6 @@ const int MOTIF[5][8] = {
   { 7, 4, 2, 0, 2, 4, 2, 0 }
 };
 
-// ------------------------------------------------------
-// 状態　演奏制御
-// ------------------------------------------------------
-// 最後に演奏した時刻
-unsigned long lastPlayTime = 0;
-int currentPlayIndex = 0;
-// 最後にWi-Fiをスキャンした時刻
-unsigned long lastScanTime = 0;
-// 非同期スキャン開始済み？
-bool wifiScanRunning = false;
-// Wi-Fiスキャン間隔（5秒）
-const unsigned long SCAN_INTERVAL = 5000;
-
-
-// ------------------------------------------------------
-// Wi-Fi情報
-// ------------------------------------------------------
-struct WiFiInfo {
-  String ssid;   // Wi-Fi名
-  String bssid;  // 固有ID
-  int rssi;      // 電波強度
-  int channel;   // チャンネル
-};
-
-// ------------------------------------------------------
-// Bluetooth情報
-// ------------------------------------------------------
-struct BtInfo {
-  String mac;
-  int rssi;
-};
-
-// ------------------------------------------------------
-// Phase10：Wi-Fi音楽DNA
-// ------------------------------------------------------
-struct WiFiDNA {
-  int motif[8];      // メロディパターン
-  int octaveShift;   // 音域
-  int rhythmBias;    // リズム傾向
-  int velocityBias;  // 強さ傾向
-  int rhythmType;
-  bool initialized;
-};
-
-
-// ------------------------------------------------------
-// 演奏者情報
-// ------------------------------------------------------
-struct Player {
-  bool active;
-  WiFiInfo wifi;
-  WiFiDNA dna;
-  // 演奏状態
-  int currentNote;   // 今鳴っている音
-  int previousNote;  // 1つ前の音
-  int phrase;        // フレーズ位置
-  int energy;        // 演奏の勢い
-  // タイマー
-  unsigned long nextTick;
-};
-
-//　最大32件保存
-WiFiInfo wifiList[32];    // WiFi一覧
-BtInfo btList[32];        // Bluetooth一覧
-WiFiDNA wifiDNAList[32];  // 個性一覧
-Player players[32];       // プレイヤー一覧
-
-int count = 0;
-int btCount = 0;
-
-
-struct ChordNote {
-  int ch;
-  int note;
-  int vel;
-};
-
-ChordNote chordBuffer[16];
-int chordCount = 0;
-
-// ------------------------------------------------------
-// ActiveNote
-// ------------------------------------------------------
-struct ActiveNote {
-  bool used;
-  int channel;
-  int note;
-  unsigned long offTime;
-};
-
-ActiveNote activeNotes[32];
-
-// 空きスロットを確保する
-int allocActiveNote() {
-  for (int i = 0; i < 32; i++) {
-    if (!activeNotes[i].used) {
-      return i;
-    }
-  }
-  return -1;  // 空きなし
-}
-
 
 // ------------------------------------------------------
 // ペンタトニックスケール
@@ -265,41 +320,182 @@ const int scaleTable[13] = {
   88   // CH13 → ミ(E6)
 };
 
+
 // メジャーペンタトニックの度数（C基準）
 // 絶対に外れ音を出さないための制約
 const int scaleMask[5] = { 0, 2, 4, 7, 9 };
 
+
 // ------------------------------------------------------
-// MIDIノート番号を音名へ変換する
-//
-// 引数
-//   note : MIDIノート番号
-//
-// 戻り値
-//   音名（C4, D4など）
+// 状態　演奏制御
 // ------------------------------------------------------
-String midiNoteToName(int note) {
-  switch (note) {
-    case 60: return "C4";
-    case 62: return "D4";
-    case 64: return "E4";
-    case 67: return "G4";
-    case 69: return "A4";
+// 最後に演奏した時刻
+unsigned long lastPlayTime = 0;
+int currentPlayIndex = 0;
 
-    case 72: return "C5";
-    case 74: return "D5";
-    case 76: return "E5";
-    case 79: return "G5";
-    case 81: return "A5";
 
-    case 84: return "C6";
-    case 86: return "D6";
-    case 88: return "E6";
+//　最大32件保存
+WiFiInfo wifiList[32];    // WiFi一覧
+BtInfo btList[32];        // Bluetooth一覧
+WiFiDNA wifiDNAList[32];  // 個性一覧
 
-    default: return "---";
+//======================================================
+// Wi-Fiスキャン状態
+//======================================================
+
+// 最後にWi-Fiをスキャンした時刻
+unsigned long lastScanTime = 0;
+// 非同期スキャン中か？
+bool wifiScanRunning = false;
+// Wi-Fiスキャン間隔（5秒）
+const unsigned long SCAN_INTERVAL = 5000;
+// スキャン結果数
+int wifiScanResult = -1;
+
+
+
+int count = 0;
+int btCount = 0;
+
+ChordNote chordBuffer[16];
+int chordCount = 0;
+
+ActiveNote activeNotes[32];
+
+
+//======================================================
+// 7. setup()
+//======================================================
+
+// ------------------------------------------------------
+// 初期化処理
+// 電源投入時に1回だけ実行される
+// ------------------------------------------------------
+void setup() {
+
+  // M5StickS3の設定を取得
+  auto cfg = M5.config();
+
+  // M5StickS3初期化
+  M5.begin(cfg);
+
+  // LCDを横向き表示
+  M5.Display.setRotation(3);
+  // 文字サイズ設定
+  M5.Display.setTextSize(1);
+  // 画面初期化
+  M5.Display.fillScreen(BLACK);
+  M5.Display.setCursor(0, 0);
+
+  // Wi-Fiをステーションモードに設定
+  // （アクセスポイントにはしない）
+  WiFi.mode(WIFI_STA);
+  // 念のため接続状態を解除
+  WiFi.disconnect();
+  delay(100);
+
+  // MIDI UART開始
+  MidiSerial.begin(MIDI_BAUD, SERIAL_8N1, -1, MIDI_TX_PIN);
+
+  // 音色の設定
+  // initInstruments();
+
+  for (int i = 0; i < 32; i++) {
+    activeNotes[i].used = false;
+  }
+
+  // PCとの通信開始
+  Serial.begin(115200);
+
+  // タイトル表示
+  M5.Display.println("DIGIMIMII");
+  M5.Display.println("WiFi Scanner");
+
+  // 起動画面を2秒表示
+  delay(2000);
+}
+
+
+//======================================================
+// 8. loop()
+//======================================================
+
+// ------------------------------------------------------
+// メインループ
+// setup()終了後に繰り返し実行される
+// ------------------------------------------------------
+void loop() {
+  // 本体ボタンやタッチ画面などの入力デバイスの現在の状態を読み取り、更新するための関数
+  M5.update();
+
+  // ボタン処理
+  updateButtons();
+
+  // シリアル入力処理(デバッグ用)
+  updateSerialInput();
+
+  // 鳴り終わった音を止める
+  updateActiveNotes();
+
+  // 状態遷移
+  updateStateMachine();
+
+  // WiFiスキャン
+  // Wi-Fiスキャンの時間になったか？
+  bool needScan = false;
+
+  if (millis() - lastScanTime >= SCAN_INTERVAL) {
+
+    lastScanTime = millis();
+
+    needScan = true;
+  }
+  if (needScan) {
+    updateMusicPlayer();
   }
 }
 
+
+// 空きスロットを確保する
+int allocActiveNote() {
+  for (int i = 0; i < 32; i++) {
+    if (!activeNotes[i].used) {
+      return i;
+    }
+  }
+  return -1;  // 空きなし
+}
+
+
+//======================================================
+// シリアル入力
+//
+// デバッグ用
+// 演奏モードを切り替える
+//======================================================
+void updateSerialInput() {
+
+  if (!Serial.available()) {
+    return;
+  }
+
+  char c = Serial.read();
+
+  if (c == 'w') {
+    mode = WIFI_ONLY;
+    Serial.println("Mode : WIFI_ONLY");
+  }
+
+  if (c == 'b') {
+    mode = BT_ONLY;
+    Serial.println("Mode : BT_ONLY");
+  }
+
+  if (c == 'm') {
+    mode = MIXED;
+    Serial.println("Mode : MIXED");
+  }
+}
 
 // ------------------------------------------------------
 // チャンネル割り当て
@@ -410,53 +606,6 @@ void playChord() {
 }
 
 
-// ------------------------------------------------------
-// 初期化処理
-// 電源投入時に1回だけ実行される
-// ------------------------------------------------------
-void setup() {
-
-  // M5StickS3の設定を取得
-  auto cfg = M5.config();
-
-  // M5StickS3初期化
-  M5.begin(cfg);
-
-  // LCDを横向き表示
-  M5.Display.setRotation(3);
-  // 文字サイズ設定
-  M5.Display.setTextSize(1);
-  // 画面初期化
-  M5.Display.fillScreen(BLACK);
-  M5.Display.setCursor(0, 0);
-
-  // Wi-Fiをステーションモードに設定
-  // （アクセスポイントにはしない）
-  WiFi.mode(WIFI_STA);
-  // 念のため接続状態を解除
-  WiFi.disconnect();
-  delay(100);
-
-  // MIDI UART開始
-  MidiSerial.begin(MIDI_BAUD, SERIAL_8N1, -1, MIDI_TX_PIN);
-
-  // 音色の設定
-  // initInstruments();
-
-  for (int i = 0; i < 32; i++) {
-    activeNotes[i].used = false;
-  }
-
-  // PCとの通信開始
-  Serial.begin(115200);
-
-  // タイトル表示
-  M5.Display.println("DIGIMIMII");
-  M5.Display.println("WiFi Scanner");
-
-  // 起動画面を2秒表示
-  delay(2000);
-}
 
 
 // ------------------------------------------------------
@@ -504,114 +653,32 @@ void updateActiveNotes() {
 
 
 // ------------------------------------------------------
-// 状態遷移
+// MIDIノート番号を音名へ変換する
+//
+// 引数
+//   note : MIDIノート番号
+//
+// 戻り値
+//   音名（C4, D4など）
 // ------------------------------------------------------
-void updateStateMachine() {
+String midiNoteToName(int note) {
+  switch (note) {
+    case 60: return "C4";
+    case 62: return "D4";
+    case 64: return "E4";
+    case 67: return "G4";
+    case 69: return "A4";
 
-  switch (systemState) {
+    case 72: return "C5";
+    case 74: return "D5";
+    case 76: return "E5";
+    case 79: return "G5";
+    case 81: return "A5";
 
-    //------------------------------------
-    // 普段の状態
-    //------------------------------------
-    case STATE_IDLE:
+    case 84: return "C6";
+    case 86: return "D6";
+    case 88: return "E6";
 
-      if (millis() - lastScanTime >= SCAN_INTERVAL) {
-
-        lastScanTime = millis();
-
-        systemState = STATE_SCAN_START;
-      }
-
-      break;
-
-    //------------------------------------
-    // スキャン開始
-    //------------------------------------
-    case STATE_SCAN_START:
-
-      startWifiScan();
-
-      systemState = STATE_SCAN_WAIT;
-
-      break;
-
-    //------------------------------------
-    // スキャン待ち
-    //------------------------------------
-    case STATE_SCAN_WAIT:
-
-      if (WiFi.scanComplete() >= 0) {
-
-        systemState = STATE_UPDATE;
-      }
-
-      break;
-
-    //------------------------------------
-    // 更新
-    //------------------------------------
-    case STATE_UPDATE:
-      {
-
-        int n = WiFi.scanComplete();
-
-        if (n < 0) {
-
-          wifiScanRunning = false;
-          systemState = STATE_IDLE;
-          break;
-        }
-
-        count = min(n, 32);
-
-        updateMusicParameters(count);
-
-        for (int i = 0; i < count; i++) {
-
-          players[i].wifi = WiFiInfo();
-
-          players[i].wifi.ssid = WiFi.SSID(i);
-          players[i].wifi.bssid = WiFi.BSSIDstr(i);
-          players[i].wifi.rssi = WiFi.RSSI(i);
-          players[i].wifi.channel = WiFi.channel(i);
-
-          generateDNA(i, players[i].wifi.bssid);
-
-          players[i].active = true;
-
-          wifiList[i] = players[i].wifi;
-        }
-
-        sortWiFiByRSSI(wifiList, count);
-
-        drawScreen();
-
-        WiFi.scanDelete();
-
-        wifiScanRunning = false;
-
-        systemState = STATE_IDLE;
-
-        break;
-      }
+    default: return "---";
   }
-}
-
-
-// ------------------------------------------------------
-// メインループ
-// setup()終了後に繰り返し実行される
-// ------------------------------------------------------
-void loop() {
-  // 本体ボタンやタッチ画面などの入力デバイスの現在の状態を読み取り、更新するための関数
-  M5.update();
-
-  // ボタン処理
-  updateButtons();
-
-  // 鳴り終わった音を止める
-  updateActiveNotes();
-
-  // 状態遷移
-  updateStateMachine();
 }

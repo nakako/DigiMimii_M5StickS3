@@ -28,6 +28,11 @@ void scanBluetooth() {
 
     BLEAdvertisedDevice dev = results->getDevice(i);
 
+    if (dev.haveName()) {
+      btList[i].name = dev.getName().c_str();
+    } else {
+      btList[i].name = "Unknown";
+    }
     btList[i].mac = dev.getAddress().toString().c_str();
     btList[i].rssi = dev.getRSSI();
   }
